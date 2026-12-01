@@ -904,6 +904,20 @@ class Video(Media):
             path = os.fspath(self._data)
             with open(path, "rb") as handle:
                 return handle.read(), (path.rsplit(".", 1)[-1].lower() or "mp4")
+        # One frame is a picture. Trainers log single reconstructions as a
+        # one-frame Video; as h264 (crf 23, yuv420p) it came back quantised
+        # with half-resolution colour, which is exactly what a reconstruction
+        # is judged on. Stored as a lossless PNG instead, under the same label,
+        # step and caption.
+        try:
+            array = _as_numpy(self._data)
+        except TypeError:
+            array = None
+        if array is not None and array.ndim == 5 and array.shape[0] == 1:
+            array = array[0]
+        if array is not None and array.ndim == 4 and array.shape[0] == 1:
+            self.kind = "image"
+            return encode_image(array[0])
         return encode_video(self._data, self.fps)
 
 class Audio(Media):
