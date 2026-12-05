@@ -1750,9 +1750,11 @@ class Run:
         name kept inside meta.json would be invisible there — which is why long
         checkpoint names showed up truncated to the 48-character slug baked
         into the run id. Percent-encoded so slashes in a checkpoint path do not
-        create nested keys.
+        create nested keys. Capped at 200 characters, the server's limit
+        (tracker.py LABEL_RE); the cap never splits a %XX escape.
         """
-        encoded = urllib.parse.quote(self.name, safe="")[:180]
+        encoded = urllib.parse.quote(self.name, safe="")[:200]
+        encoded = re.sub(r"%[0-9A-Fa-f]?$", "", encoded)
         try:
             signed = _post(
                 f"{self.base_url}/track/runs/{self.run_id}/urls",
