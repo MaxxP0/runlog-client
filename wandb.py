@@ -27,6 +27,7 @@ import argparse
 import atexit
 import base64
 import concurrent.futures
+import hashlib
 import html as _html
 import io
 import json
@@ -55,6 +56,7 @@ from typing import Any
 __all__ = [
     "init", "log", "login", "watch", "finish", "config", "summary",
     "Image", "Video", "Audio", "Html", "Table", "Run", "run",
+    "search_runs", "media_steps", "list_media", "download_media",
     "list_projects", "list_runs", "get_run", "history",
 ]
 
@@ -2581,9 +2583,204 @@ def list_runs(project: str) -> list[dict]:
     return _read(f"/runlog/api/runs?project={urllib.parse.quote(project)}").get("runs", [])
 
 
+def _run_path(project: str, run_id: str) -> str:
+    return "/runlog/api/runs/" + "/".join(urllib.parse.quote(x, safe="") for x in (project, run_id))
+
+
+def _project_indexes(projects: list[str], max_age: float, fresh: bool) -> list[list[dict]]:
+    # list_projects has already authenticated this request. Only reuse the
+    # index for this server, credential and exact set of accessible projects.
+    if max_age:
+        scope = json.dumps([_setting("url"), _setting("read_key"), projects])
+        name = hashlib.sha256(scope.encode()).hexdigest() + ".json"
+        directory = os.path.join(os.path.expanduser(os.getenv("XDG_CACHE_HOME") or "~/.cache"), "runlog")
+        path = os.path.join(directory, name)
+        try:
+            with open(path, encoding="utf-8") as handle:
+                if not fresh and 0 <= time.time() - os.fstat(handle.fileno()).st_mtime < max_age:
+                    indexes = json.load(handle)
+                    if isinstance(indexes, list) and len(indexes) == len(projects) and all(
+                            isinstance(rows, list) for rows in indexes):
+                        return indexes
+        except (OSError, ValueError):
+            pass
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        indexes = list(pool.map(list_runs, projects))
+    if max_age:
+        try:
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as handle:
+                json.dump(indexes, handle)
+            os.replace(handle.name, path)
+        except OSError:
+            pass  # A read-only filesystem must not prevent browsing.
+    return indexes
+
+
+def search_runs(query: str = "", *, project: str | None = None, state: str | None = None,
+                max_age: float = 0, fresh: bool = False) -> list[dict]:
+    """Dashboard runs across projects. Positive max_age permits cached indexes in seconds."""
+    if project:
+        projects, indexes = [project], [list_runs(project)]
+    else:
+        projects = list_projects()
+        indexes = _project_indexes(projects, max_age, fresh)
+    needle = query.casefold()
+    rows = []
+    for name, runs in zip(projects, indexes):
+        for row in runs:
+            if state and row["state"] != state:
+                continue
+            names = [name]
+            for part in [row, *row.get("parts", [])]:
+                names.extend([part["run_id"], part["name"]])
+            if any(needle in value.casefold() for value in names):
+                rows.append(dict(row, project=name))
+    return sorted(rows, key=lambda row: row["last_activity"], reverse=True)
+
+
+def media_steps(project: str, run_id: str) -> dict:
+    """All available sample steps by label, including steps outside the gallery."""
+    return _read(_run_path(project, run_id) + "?media_only=true")["media_steps"]
+
+
+def list_media(project: str, run_id: str, *, label: str | None = None,
+               step: int | None = None, kind: str | None = None) -> list[dict]:
+    """One batch per matching label. Default to each label's latest step."""
+    path = _run_path(project, run_id)
+    if label is not None and step is not None:
+        wanted = {(label, step)}
+        items = []
+    else:
+        gallery = _read(path + "?media_only=true")
+        wanted = {(key, steps[-1] if step is None else step)
+                  for key, steps in gallery["media_steps"].items()
+                  if steps and (label is None or label == key) and (step is None or step in steps)}
+        items = [m for m in gallery["media"] if (m["label"], m["step"]) in wanted]
+    # The dashboard drops whole batches when it reaches the signing limit.
+    for key, at in sorted(wanted - {(m["label"], m["step"]) for m in items}):
+        params = urllib.parse.urlencode({"label": key, "step": at})
+        items.extend(_read(f"{path}/media-at?{params}")["media"])
+    return sorted((m for m in items if kind is None or m["kind"] == kind),
+                  key=lambda m: (-m["step"], m["label"], m["name"]))
+
+
+def download_media(project: str, item: dict, directory: str) -> str:
+    """Save a list_media item under a unique local name. Return its absolute path."""
+    directory = os.path.abspath(directory)
+    os.makedirs(directory, exist_ok=True)
+    # Never use a remote path as a local filename, or open logged HTML as a page.
+    suffix = os.path.splitext(item["name"])[1].lower()
+    if suffix not in {".png", ".jpeg", ".jpg", ".gif", ".webp", ".wav", ".mp3",
+                      ".flac", ".mp4", ".webm", ".mov", ".ogg"}:
+        suffix = ".bin"
+    if item["kind"] == "html":
+        suffix = ".txt"
+        path = _run_path(project, item["run_id"]) + "/media/" + urllib.parse.quote(item["name"], safe="")
+        data = _read(path)["text"].encode()
+    else:
+        url = item["url"]
+        if urllib.parse.urlsplit(url).scheme not in {"https", "http"}:
+            raise ValueError("Expected an HTTP media URL")
+    with tempfile.NamedTemporaryFile(dir=directory, prefix=f"step-{int(item['step'])}-",
+                                     suffix=suffix, delete=False) as out:
+        try:
+            if item["kind"] == "html":
+                out.write(data)
+            else:
+                # The signed storage URL needs no Runlog credentials.
+                with urllib.request.urlopen(url, timeout=60) as response:
+                    shutil.copyfileobj(response, out)
+                    if response.length:
+                        raise IOError("Incomplete media download")
+        except Exception:
+            out.close()
+            os.unlink(out.name)
+            raise
+    return out.name
+
+
+def _browse(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="runlog browse", description="Read-only JSON for agents and scripts")
+    commands = parser.add_subparsers(dest="command", required=True)
+    runs = commands.add_parser("runs", help="search all projects by run name, ID or project")
+    runs.add_argument("--project")
+    runs.add_argument("--search", default="")
+    runs.add_argument("--state")
+    runs.add_argument("--fresh", action="store_true", help="skip the 30-second cross-project index cache")
+    for command, help_text in [
+        ("show", "config, outcome and latest metrics"),
+        ("history", "one metric series"),
+        ("console", "recent console lines"),
+        ("steps", "all sample steps by label"),
+        ("media", "list or save samples, latest step per label by default"),
+    ]:
+        sub = commands.add_parser(command, help=help_text)
+        sub.add_argument("project")
+        sub.add_argument("run_id")
+        if command == "history":
+            sub.add_argument("metric")
+        elif command == "console":
+            sub.add_argument("--lines", type=int, default=50)
+        elif command == "media":
+            media = sub
+            media.add_argument("--label")
+            media.add_argument("--kind", choices=["image", "audio", "video", "html", "file"])
+            media.add_argument("--step", type=int)
+            media.add_argument("--save", metavar="DIR", help="download this page and include local paths")
+    for sub, limit in [(runs, 50), (media, 12)]:
+        sub.add_argument("--limit", type=int, default=limit)
+        sub.add_argument("--offset", type=int, default=0)
+    args = parser.parse_args(argv)
+    if getattr(args, "offset", 0) < 0 or min(getattr(args, "limit", 1), getattr(args, "lines", 1)) < 1:
+        parser.error("limit and lines must be positive, offset must be nonnegative")
+    try:
+        if args.command == "runs":
+            rows = search_runs(args.search, project=args.project, state=args.state,
+                               max_age=30, fresh=args.fresh)
+        else:
+            path = _run_path(args.project, args.run_id)
+            if args.command == "media":
+                rows = list_media(args.project, args.run_id, label=args.label, kind=args.kind, step=args.step)
+            elif args.command == "steps":
+                result = media_steps(args.project, args.run_id)
+            elif args.command == "console":
+                result = {"lines": _read(path + "/console")["text"].splitlines()[-args.lines:]}
+            elif args.command == "history":
+                result = history(args.project, args.run_id, args.metric)
+                if not result:
+                    raise ValueError("Unknown metric. Use browse show to list metric names.")
+            else:
+                result = _read(path + "?metrics_only=true&points=100")
+                result["metrics"] = {
+                    key: {"step": (series.get("steps") or [None])[-1],
+                          "value": (series.get("values") or [None])[-1]}
+                    for key, series in result["metrics"].items()}
+        if args.command in ("runs", "media"):
+            end = args.offset + args.limit
+            page = rows[args.offset:end]
+            if args.command == "media":
+                if args.save and page:
+                    def save(item):
+                        return download_media(args.project, item, args.save)
+
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                        for item, path in zip(page, pool.map(save, page)):
+                            item["path"] = path
+                for item in page:
+                    item.pop("url", None)
+            result = {"total": len(rows), "next_offset": end if end < len(rows) else None,
+                      args.command: page}
+        print(json.dumps(result))
+        return 0
+    except (RuntimeError, ValueError, OSError, http.client.HTTPException) as exc:
+        print(json.dumps({"error": str(exc)}), file=sys.stderr)
+        return 1
+
+
 def get_run(project: str, run_id: str) -> dict:
     """One run in full: config, machine, summary, metrics, samples, outcome."""
-    return _read(f"/runlog/api/runs/{urllib.parse.quote(project)}/{urllib.parse.quote(run_id)}")
+    return _read(_run_path(project, run_id))
 
 
 def history(project: str, run_id: str, metric: str | None = None) -> dict:
@@ -2591,7 +2788,7 @@ def history(project: str, run_id: str, metric: str | None = None) -> dict:
 
     Downsampled by the server for very long runs, the same as the charts.
     """
-    metrics = get_run(project, run_id).get("metrics", {})
+    metrics = _read(_run_path(project, run_id) + "?metrics_only=true").get("metrics", {})
     return metrics if metric is None else metrics.get(metric, {})
 
 
@@ -3289,13 +3486,15 @@ def smoke(project: str = "smoke") -> int:
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["browse"]:
+        return _browse(argv[1:])
     if argv[:1] == ["configure"]:
         return configure(argv[1:])
     # Installed with pip this file is also the `runlog` command.
     started_as = os.path.basename(sys.argv[0] or "")
     parser = argparse.ArgumentParser(
         prog="python wandb.py" if started_as.endswith(".py") or not started_as else started_as,
-        epilog="`configure` asks for the address and the keys instead (see `configure --help`).")
+        epilog="Use `browse --help` for read-only access to runs, metrics and media. `configure` asks for the address and the keys instead (see `configure --help`).")
     parser.add_argument("--url", help="tracker base URL")
     parser.add_argument("--key", help="TRACKER_API_KEY value")
     parser.add_argument("--key-stdin", action="store_true",
